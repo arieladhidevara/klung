@@ -1059,6 +1059,16 @@ liveSession=createLiveSession({
   getPlaybackRate:()=>playbackSpeed,
   isPlaying:()=>playing,
   onMasterPlay:()=>play(),
+  saveHostProject:()=>{
+    if(!notes.length)return;
+    try{sessionStorage.setItem('klung:live-host-project:v1',JSON.stringify(projectPayload()))}catch(error){console.warn('Could not save live project for refresh',error)}
+  },
+  restoreHostProject:async()=>{
+    const saved=sessionStorage.getItem('klung:live-host-project:v1');
+    if(!saved)throw new Error('Live project could not be restored. Load the song again.');
+    await loadProjectData(JSON.parse(saved));
+  },
+  clearHostProject:()=>sessionStorage.removeItem('klung:live-host-project:v1'),
   noteNames,
   noteColors:NOTE_COLORS,
   noteInk,
