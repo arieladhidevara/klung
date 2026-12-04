@@ -30,8 +30,13 @@ async function createVerifier(key){
   return crypto.subtle.importKey('raw',bytes,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
 }
 
-const HOST_KEY='klung:live-host:v1', MASTER_GRACE_MS=45000;
-function readHost(){try{const value=JSON.parse(sessionStorage.getItem(HOST_KEY)||'null');return value&&isFourDigitCode(value.code)&&value.id&&value.publicKey&&value.privateJwk?value:null}catch{return null}}
+const HOST_KEY='klung:live-host:v1', HEARTBEAT_MS=3000, MASTER_GRACE_MS=20000, FOREGROUND_GRACE_MS=5000;
+function readHost(){try{
+  const value=JSON.parse(sessionStorage.getItem(HOST_KEY)||'null');
+  if(!value||!isFourDigitCode(value.code)||!value.id||!value.publicKey||!value.privateJwk)return null;
+  if(value.lastActiveAt&&Date.now()-value.lastActiveAt>MASTER_GRACE_MS){sessionStorage.removeItem(HOST_KEY);return null}
+  return value;
+}catch{return null}}
 
 export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPlaying,onMasterPlay,saveHostProject,restoreHostProject,clearHostProject,noteNames,noteColors,noteInk,allPitches}){
   const route=sessionRoute(location.pathname,location.search),joinCode=route.code,joinKey=route.key;
@@ -48,10 +53,30 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
   let flushingSnapshots=false,expectedSnapshotVersion='',songRequestTimer=null;
   const outgoingTransfers=new Map();
   const peers=new Map(),pendingPings=new Map(),leaveTimers=new Map();
-  let onlinePresence=new Set(),masterPresent=false,masterMissingTimer=null,ending=false;
-  function cancelMasterMissing(){if(masterMissingTimer!==null)clearTimeout(masterMissingTimer);masterMissingTimer=null}
+  let onlinePresence=new Set(),masterPresent=false,ending=false;
+  let heartbeatTimer=null,watchdogTimer=null,lastMasterSignal=Date.now(),foregroundDeadline=0,waitingForMaster=false;
+  function stopHeartbeat(){if(heartbeatTimer!==null)clearInterval(heartbeatTimer);heartbeatTimer=null}
+  function stopWatchdog(){if(watchdogTimer!==null)clearInterval(watchdogTimer);watchdogTimer=null}
+  function heartbeat(){
+    if(role!=='master'||ending)return;
+    try{const saved=JSON.parse(sessionStorage.getItem(HOST_KEY)||'null');if(saved?.code===code){saved.lastActiveAt=Date.now();sessionStorage.setItem(HOST_KEY,JSON.stringify(saved))}}catch{}
+    if(liveConnected())void sendFromMaster('heartbeat',{version:snapshotVersion,masterNow:Date.now()}).catch(()=>{});
+  }
+  function startHeartbeat(){stopHeartbeat();heartbeat();heartbeatTimer=setInterval(heartbeat,HEARTBEAT_MS)}
+  function checkMasterLease(){
+    if(ending||role!=='mobile'||document.visibilityState==='hidden')return;
+    const now=Date.now(),deadline=Math.max(lastMasterSignal+MASTER_GRACE_MS,foregroundDeadline);
+    if(now>=deadline)returnToJoin('The master has left this session. Enter a new code to join.');
+    else if(now-lastMasterSignal>=HEARTBEAT_MS*3)waitForMaster();
+  }
+  function startWatchdog(){stopWatchdog();lastMasterSignal=Date.now();watchdogTimer=setInterval(checkMasterLease,1000)}
+  function noteMasterSignal(){
+    lastMasterSignal=Date.now();
+    const wasWaiting=waitingForMaster;waitingForMaster=false;
+    if(wasWaiting&&liveConnected()){sayHello();if(snapshot)void startClockSync()}
+  }
   function returnToJoin(message){
-    if(ending)return;ending=true;cancelMasterMissing();missingSessionGuard.stop();
+    if(ending)return;ending=true;stopWatchdog();stopHeartbeat();missingSessionGuard.stop();
     if(songRequestTimer)clearInterval(songRequestTimer);if(clockTimer)clearTimeout(clockTimer);
     cancelAnimationFrame(mobileFrame);void wakeLock?.release().catch(()=>{});
     mobileTransport.playing=false;room?.close();room=null;
@@ -59,10 +84,9 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     location.replace(joinSessionUrl(location.origin));
   }
   function waitForMaster(){
-    if(!masterId||masterPresent||!liveConnected()||masterMissingTimer!==null||ending)return;
-    mobileTransport.playing=false;mobileTransport.status='RECONNECTING TO MASTER';
+    if(ending||waitingForMaster)return;
+    waitingForMaster=true;mobileTransport.playing=false;mobileTransport.status='RECONNECTING TO MASTER';
     if(!$('#mobileCue').hidden)setMobileStatus('RECONNECTING TO MASTER',true);
-    masterMissingTimer=setTimeout(()=>{masterMissingTimer=null;if(!masterPresent&&liveConnected())returnToJoin('The master has left this session. Enter a new code to join.')},MASTER_GRACE_MS);
   }
   const mobileTimeline=$('#mobileTimeline'),mobileTimelineContext=mobileTimeline?.getContext('2d');
   const displayedName=pitch=>noteNames[((pitch%12)+12)%12];
@@ -119,6 +143,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     const bytes=encoder.encode(canonicalJson(unsigned));
     const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},signer,bytes);
     const signed={...unsigned,signature:toBase64Url(new Uint8Array(signature))};
+    if(!liveConnected())return false;
     return recipient?room.sendDirect(kind,signed,recipient):room.send(kind,signed);
   }
   async function verifyFromMaster(data){
@@ -162,6 +187,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     }));
   }
   function onPresence(list){
+    if(ending)return;
     if(role==='master'){
       // A four-digit code can collide with an existing live master. Never play over
       // somebody else's room. Tell the host to end and generate a fresh code.
@@ -199,7 +225,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
           returnToJoin('The original master has left. Enter the new session code.');
           return;
         }
-        const reappeared=!masterPresent;masterPresent=true;cancelMasterMissing();
+        const reappeared=!masterPresent;masterPresent=true;
         if(reappeared&&verifier&&!masterCodeConflict){sayHello();if(snapshot)void startClockSync()}
         if(!verifier&&!verifyingMaster&&!masterCodeConflict){
           verifyingMaster=true;masterId=discovered.id;sessionPublicKey=discovered.key;
@@ -242,13 +268,14 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       renderMasterPlayers();
       // A reloaded master has the same signing key and room. Ask phones to re-register.
       void sendFromMaster('resume',{version:snapshotVersion});
+      startHeartbeat();
       if(downloadQueue.size)queueSnapshotFlush();
     }
   }
   function onDisconnect(){
     if(ending)return;
     if(role==='mobile'){
-      masterPresent=false;cancelMasterMissing();missingSessionGuard.stop();
+      masterPresent=false;missingSessionGuard.stop();waitForMaster();
       if(!snapshot){
         $('#mobileConnectTitle').textContent='Reconnecting…';
         $('#mobileConnectText').textContent='Trying to reach the session relay.';
@@ -312,10 +339,15 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     if(masterId&&data.source!==masterId)return;
     if(data.target&&data.target!==clientId&&!Array.isArray(data.target))return;
     if(Array.isArray(data.target)&&!data.target.includes(clientId))return;
+    if(data.kind==='ended'){returnToJoin('The master has ended this session. Enter a new code to join.');return}
+    noteMasterSignal();
+    // A signed heartbeat proves the host is actually alive even if Presence is stale.
+    // It also repairs a missed resume/song-change packet.
+    if(data.kind==='heartbeat'&&(!data.version||data.version===snapshotVersion||data.version===expectedSnapshotVersion))return;
     if(data.kind==='resume'&&data.version===snapshotVersion&&snapshot){
       sayHello();void startClockSync();return;
     }
-    if(data.kind==='snapshot-updated'||data.kind==='resume'){
+    if(data.kind==='snapshot-updated'||data.kind==='resume'||data.kind==='heartbeat'){
       if(typeof data.version!=='string'||!data.version||
          data.version===snapshotVersion||data.version===expectedSnapshotVersion)return;
       // A new song replaces the cached notes, but players keep their assigned pitches.
@@ -361,7 +393,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       return;
     }
     if(data.kind==='room-full'){showConnectionError('Room is full. Maximum 50 players.');return}
-    if(data.kind==='ended')returnToJoin('The master has ended this session. Enter a new code to join.')
+
   }
   function queueSnapshotFlush(delay=350){
     if(downloadTimer)clearTimeout(downloadTimer);
@@ -512,7 +544,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
         if(resume&&restoreHostProject)await restoreHostProject();
       }else{
         code=newSessionCode();const credentials=await createMasterKey();signer=credentials.signer;publicKey=credentials.publicKey;
-        sessionStorage.setItem(HOST_KEY,JSON.stringify({code,id:clientId,publicKey,privateJwk:credentials.privateJwk}));
+        sessionStorage.setItem(HOST_KEY,JSON.stringify({code,id:clientId,publicKey,privateJwk:credentials.privateJwk,lastActiveAt:Date.now()}));
       }
       saveHostProject?.();
       await connect(code);
@@ -525,14 +557,14 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
         color:{dark:'#14211fff',light:'#ffffffff'}});
       renderMasterPlayers();
     }catch(error){
-      room?.close();room=null;role=null;$('#info').textContent='Could not start session: '+error.message;
+      stopHeartbeat();room?.close();room=null;role=null;$('#info').textContent='Could not start session: '+error.message;
     }finally{joining=false}
   }
   async function end(){
     if(role==='master'){
-      if(ending)return;ending=true;
+      if(ending)return;ending=true;stopHeartbeat();
       try{sessionStorage.removeItem(HOST_KEY);clearHostProject?.()}catch{}
-      try{await sendFromMaster('ended');await wait(250)}catch{}
+      try{await sendFromMaster('ended');await wait(200);await sendFromMaster('ended');await wait(200)}catch{}
     }
     else if(role==='mobile')sendFromPlayer('bye');
     room?.close();room=null;code='';masterId=null;snapshot=null;peers.clear();
@@ -730,7 +762,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     $('#mobileReconnect').onclick=()=>{room?.reconnect();$('#mobileReconnect').hidden=true};
     if(!joinCode){showConnectionError('Invalid session code. Enter the four-digit code shown by the master.');return}
     if(!realtimeConfigured()){showConnectionError('Realtime relay has not been configured on this deployment.');return}
-    role='mobile';code=joinCode;
+    role='mobile';code=joinCode;startWatchdog();
     // Old /joinsession/1234 bookmarks still work; keep the actual room at /1234.
     if(isLegacyJoinSessionPath(location.pathname))history.replaceState(null,'',sessionUrl(location.origin,joinCode)+location.search+location.hash);
     try{
@@ -761,11 +793,25 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
   // Safari may freeze an inactive tab. On foreground resume, ask the master for
   // the latest transport so missed Pause/Seek events don't leave the player behind.
   document.addEventListener('visibilitychange',()=>{
-    if(!isMobile||document.visibilityState!=='visible'||!snapshot||!liveConnected())return;
-    sayHello();
-    void startClockSync();
+    if(document.visibilityState!=='visible'||ending)return;
+    if(role==='master'){heartbeat();return}
+    if(!isMobile)return;
+    // A sleeping phone may have missed both the end event and Presence changes.
+    // Give a still-active master a short chance to prove liveness after wake.
+    foregroundDeadline=Date.now()+FOREGROUND_GRACE_MS;
+    if(!liveConnected()){room?.reconnect();return}
+    sayHello();if(snapshot)void startClockSync();
   });
+  window.addEventListener('pagehide',()=>{
+    // Reload and tab close look identical here: release the socket immediately,
+    // but keep the host key so a reload can resume inside its lease.
+    if(role==='master'&&!ending)heartbeat();
+    stopHeartbeat();stopWatchdog();room?.close();
+  });
+  window.addEventListener('pageshow',event=>{if(event.persisted&&(role==='master'||isMobile))location.reload()});
 
+  $('#liveSessionClose').title='Hide this panel (keeps the live session running)';
+  $('#liveSessionClose').setAttribute('aria-label','Hide session panel, keep session live');
   $('#liveSessionClose').onclick=()=>{$('#liveSessionModal').hidden=true};
   $('#liveSessionEnd').onclick=end;
   $('#liveSessionCopy').onclick=async()=>{try{await navigator.clipboard.writeText($('#liveSessionLink').value);$('#liveSessionCopy').textContent='COPIED';setTimeout(()=>$('#liveSessionCopy').textContent='COPY',1200)}catch{}}
