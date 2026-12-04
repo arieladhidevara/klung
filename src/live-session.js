@@ -22,7 +22,7 @@ function fromBase64Url(value){
 async function createMasterKey(){
   const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
   const publicBytes=await crypto.subtle.exportKey('raw',pair.publicKey);
-  return {signer:pair.privateKey,publicKey:toBase64Url(new Uint8Array(publicBytes))};
+  return {signer:pair.privateKey,publicKey:toBase64Url(new Uint8Array(publicBytes)),privateJwk:await crypto.subtle.exportKey('jwk',pair.privateKey)};
 }
 async function createVerifier(key){
   const bytes=fromBase64Url(key);
@@ -30,21 +30,40 @@ async function createVerifier(key){
   return crypto.subtle.importKey('raw',bytes,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
 }
 
-export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPlaying,onMasterPlay,noteNames,noteColors,noteInk,allPitches}){
+const HOST_KEY='klung:live-host:v1', MASTER_GRACE_MS=45000;
+function readHost(){try{const value=JSON.parse(sessionStorage.getItem(HOST_KEY)||'null');return value&&isFourDigitCode(value.code)&&value.id&&value.publicKey&&value.privateJwk?value:null}catch{return null}}
+
+export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPlaying,onMasterPlay,saveHostProject,restoreHostProject,clearHostProject,noteNames,noteColors,noteInk,allPitches}){
   const route=sessionRoute(location.pathname,location.search),joinCode=route.code,joinKey=route.key;
   const isMobile=route.isPlayer,isJoinPage=route.isJoinPage;
-  const clientId=randomId();
+  const storedHost=!isMobile&&!isJoinPage?readHost():null;
+  const clientId=storedHost?.id||randomId();
   let role=isMobile?'mobile':null,room=null,code='',signer=null,publicKey='',verifier=null;
   let sessionPublicKey=joinKey,verifyingMaster=false,masterCodeConflict=false;
   let snapshot=null,snapshotVersion='',masterId=null,clockOffset=0,clockSamples=[],mobileSelection=new Set();
   let mobileTransport={playing:false,position:0,executeAt:0,playbackRate:1,status:'Waiting for master'};
   let mobileFrame=0,mobileLastFrame=0,wakeLock=null,joining=false;
-  let transportSeq=0,lastSeq=0,lastSyncAt=0,pendingTransport=null,masterTransport=null;
+  let transportSeq=Date.now()*1000,lastSeq=0,lastSyncAt=0,pendingTransport=null,masterTransport=null;
   let download=null,downloadQueue=new Set(),downloadTimer=null,clockTimer=null;
   let flushingSnapshots=false,expectedSnapshotVersion='',songRequestTimer=null;
   const outgoingTransfers=new Map();
   const peers=new Map(),pendingPings=new Map(),leaveTimers=new Map();
-  let onlinePresence=new Set();
+  let onlinePresence=new Set(),masterPresent=false,masterMissingTimer=null,ending=false;
+  function cancelMasterMissing(){if(masterMissingTimer!==null)clearTimeout(masterMissingTimer);masterMissingTimer=null}
+  function returnToJoin(message){
+    if(ending)return;ending=true;cancelMasterMissing();missingSessionGuard.stop();
+    if(songRequestTimer)clearInterval(songRequestTimer);if(clockTimer)clearTimeout(clockTimer);
+    cancelAnimationFrame(mobileFrame);void wakeLock?.release().catch(()=>{});
+    mobileTransport.playing=false;room?.close();room=null;
+    try{localStorage.removeItem(savedNotesKey());sessionStorage.setItem('klung:join-feedback',message)}catch{}
+    location.replace(joinSessionUrl(location.origin));
+  }
+  function waitForMaster(){
+    if(!masterId||masterPresent||!liveConnected()||masterMissingTimer!==null||ending)return;
+    mobileTransport.playing=false;mobileTransport.status='RECONNECTING TO MASTER';
+    if(!$('#mobileCue').hidden)setMobileStatus('RECONNECTING TO MASTER',true);
+    masterMissingTimer=setTimeout(()=>{masterMissingTimer=null;if(!masterPresent&&liveConnected())returnToJoin('The master has left this session. Enter a new code to join.')},MASTER_GRACE_MS);
+  }
   const mobileTimeline=$('#mobileTimeline'),mobileTimelineContext=mobileTimeline?.getContext('2d');
   const displayedName=pitch=>noteNames[((pitch%12)+12)%12];
   const liveConnected=()=>room?.connected()===true;
@@ -177,9 +196,11 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
         if((sessionPublicKey&&discovered.key!==sessionPublicKey)||
            (masterId&&discovered.id!==masterId)){
           masterCodeConflict=true;
-          showConnectionError('The session code is now used by a different master. Request a new code.');
+          returnToJoin('The original master has left. Enter the new session code.');
           return;
         }
+        const reappeared=!masterPresent;masterPresent=true;cancelMasterMissing();
+        if(reappeared&&verifier&&!masterCodeConflict){sayHello();if(snapshot)void startClockSync()}
         if(!verifier&&!verifyingMaster&&!masterCodeConflict){
           verifyingMaster=true;masterId=discovered.id;sessionPublicKey=discovered.key;
           void createVerifier(discovered.key).then(key=>{
@@ -194,14 +215,15 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
             .finally(()=>{verifyingMaster=false});
         }
       }else if(masterId){
-        // Song stays cached locally, but the host's controls are offline.
-        if(!$('#mobileCue').hidden&&!mobileTransport.playing)setMobileStatus('MASTER OFFLINE',true);
+        masterPresent=false;waitForMaster();
       }
     }
   }
   function onReady(){
+    if(ending)return;
     updateOwnPresence();
     if(role==='mobile'){
+      onPresence(room?.getPresence()||[]);
       if(isFourDigitCode(joinCode)&&!joinKey)missingSessionGuard.start();
       $('#mobileConnectTitle').textContent='Connected · loading song…';
       $('#mobileConnectText').textContent='Downloading the note timeline once.';
@@ -218,12 +240,15 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     }else{
       $('#info').textContent='Live session connected. Players can scan the QR.';
       renderMasterPlayers();
+      // A reloaded master has the same signing key and room. Ask phones to re-register.
+      void sendFromMaster('resume',{version:snapshotVersion});
       if(downloadQueue.size)queueSnapshotFlush();
     }
   }
   function onDisconnect(){
+    if(ending)return;
     if(role==='mobile'){
-      missingSessionGuard.stop();
+      masterPresent=false;cancelMasterMissing();missingSessionGuard.stop();
       if(!snapshot){
         $('#mobileConnectTitle').textContent='Reconnecting…';
         $('#mobileConnectText').textContent='Trying to reach the session relay.';
@@ -283,10 +308,14 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       }
       return;
     }
-    if(role!=='mobile'||!await verifyFromMaster(data))return;
+    if(ending||role!=='mobile'||!await verifyFromMaster(data))return;
+    if(masterId&&data.source!==masterId)return;
     if(data.target&&data.target!==clientId&&!Array.isArray(data.target))return;
     if(Array.isArray(data.target)&&!data.target.includes(clientId))return;
-    if(data.kind==='snapshot-updated'){
+    if(data.kind==='resume'&&data.version===snapshotVersion&&snapshot){
+      sayHello();void startClockSync();return;
+    }
+    if(data.kind==='snapshot-updated'||data.kind==='resume'){
       if(typeof data.version!=='string'||!data.version||
          data.version===snapshotVersion||data.version===expectedSnapshotVersion)return;
       // A new song replaces the cached notes, but players keep their assigned pitches.
@@ -332,7 +361,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       return;
     }
     if(data.kind==='room-full'){showConnectionError('Room is full. Maximum 50 players.');return}
-    if(data.kind==='ended'){showConnectionError('The master has ended this session.');room?.close()}
+    if(data.kind==='ended')returnToJoin('The master has ended this session. Enter a new code to join.')
   }
   function queueSnapshotFlush(delay=350){
     if(downloadTimer)clearTimeout(downloadTimer);
@@ -467,16 +496,25 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     }
     clockTimer=setTimeout(()=>{void startClockSync()},120000);
   }
-  async function host(){
+  async function host({resume=false}={}){
     if(room&&role==='master'){$('#liveSessionModal').hidden=false;return}
     if(joining)return;
     if(!realtimeConfigured()){
       $('#info').textContent='Klung Realtime not configured. Set the two Vercel Supabase public variables.';
       return;
     }
-    joining=true;role='master';code=newSessionCode();snapshotVersion=randomId();masterCodeConflict=false;
+    joining=true;ending=false;role='master';snapshotVersion=randomId();masterCodeConflict=false;
+    const previous=readHost();
     try{
-      const credentials=await createMasterKey();signer=credentials.signer;publicKey=credentials.publicKey;
+      if(previous){
+        code=previous.code;publicKey=previous.publicKey;
+        signer=await crypto.subtle.importKey('jwk',previous.privateJwk,{name:'ECDSA',namedCurve:'P-256'},true,['sign']);
+        if(resume&&restoreHostProject)await restoreHostProject();
+      }else{
+        code=newSessionCode();const credentials=await createMasterKey();signer=credentials.signer;publicKey=credentials.publicKey;
+        sessionStorage.setItem(HOST_KEY,JSON.stringify({code,id:clientId,publicKey,privateJwk:credentials.privateJwk}));
+      }
+      saveHostProject?.();
       await connect(code);
       const url=joinUrl();
       $('#liveSessionCode').textContent=code;
@@ -491,7 +529,11 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     }finally{joining=false}
   }
   async function end(){
-    if(role==='master')await sendFromMaster('ended');
+    if(role==='master'){
+      if(ending)return;ending=true;
+      try{sessionStorage.removeItem(HOST_KEY);clearHostProject?.()}catch{}
+      try{await sendFromMaster('ended');await wait(250)}catch{}
+    }
     else if(role==='mobile')sendFromPlayer('bye');
     room?.close();room=null;code='';masterId=null;snapshot=null;peers.clear();
     for(const timer of leaveTimers.values())clearTimeout(timer);
@@ -505,7 +547,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       transfer.waiters.clear();
     }
     outgoingTransfers.clear();
-    role=isMobile?'mobile':null;masterCodeConflict=false;
+    role=isMobile?'mobile':null;masterCodeConflict=false;ending=false;
     $('#liveSessionModal').hidden=true;
     $('#hostSession')?.classList.remove('active');
     if($('#hostSession'))$('#hostSession').innerHTML='<span>⌁</span> MOBILE';
@@ -537,8 +579,10 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     lastSyncAt=Date.now();broadcastSeek(position,true);
   }
   function refresh(){
-    if(!liveConnected()||role!=='master')return;
+    if(role!=='master'||ending)return;
+    saveHostProject?.();
     snapshotVersion=randomId();
+    if(!liveConnected())return;
     // Tell all phones the song changed; each downloads it on its own topic.
     void sendFromMaster('snapshot-updated',{version:snapshotVersion});
     void sendCurrentTransport();
@@ -696,7 +740,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
       // Safari or forcing everyone else to reconnect.
       if(songRequestTimer)clearInterval(songRequestTimer);
       songRequestTimer=setInterval(()=>{
-        if(role==='mobile'&&!snapshot&&liveConnected()&&verifier&&!masterCodeConflict){
+        if(role==='mobile'&&!ending&&!snapshot&&liveConnected()&&verifier&&!masterCodeConflict){
           $('#mobileConnectTitle').textContent='Waiting for song…';
           $('#mobileConnectText').textContent='Requesting notes from the master again.';
           sayHello();
@@ -726,7 +770,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
   $('#liveSessionEnd').onclick=end;
   $('#liveSessionCopy').onclick=async()=>{try{await navigator.clipboard.writeText($('#liveSessionLink').value);$('#liveSessionCopy').textContent='COPIED';setTimeout(()=>$('#liveSessionCopy').textContent='COPY',1200)}catch{}}
   $('#liveSessionPlay').onclick=()=>onMasterPlay();
-  $('#hostSession').onclick=host;
+  $('#hostSession').onclick=()=>host({resume:Boolean(readHost())});
   if(isJoinPage){
     document.body.classList.add('join-session-mode');
     $('#joinSessionPage').hidden=false;
@@ -758,6 +802,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     });
   }
   if(isMobile)void initMobile();
+  else if(storedHost)queueMicrotask(()=>{void host({resume:true})});
 
   return {isMobile,host,end,preparePlay,broadcastPause,broadcastSeek,broadcastSync,refresh,show:()=>{$('#liveSessionModal').hidden=false},isHosting:()=>Boolean(room&&role==='master')};
 }
