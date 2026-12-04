@@ -158,7 +158,7 @@
       <button id="liveSessionClose" class="live-session-close" type="button" aria-label="Close">×</button>
       <span class="live-session-kicker">MASTER SESSION</span>
       <h2 id="liveSessionTitle">Scan or enter the code</h2>
-      <p>Scan the QR to join instantly, or open /joinsession and enter the 4-digit code. Supports up to 50 phones.</p>
+      <p>Scan the QR or open the shared link, then enter the 4-digit code below. Supports up to 50 phones.</p>
       <canvas id="liveSessionQr" width="260" height="260" aria-label="Mobile join QR code"></canvas>
       <strong id="liveSessionCode" class="live-session-code">—— ——</strong>
       <div class="live-session-link-row"><input id="liveSessionLink" readonly aria-label="Mobile join link" /><button id="liveSessionCopy" type="button">COPY</button></div>
@@ -185,6 +185,13 @@
     <div class="mobile-cue" id="mobileCue" hidden>
       <canvas id="mobileTimeline" class="mobile-cue-timeline" aria-label="Selected notes in the performance"></canvas>
       <div class="mobile-cue-status"><span id="mobileCueDot"></span><strong id="mobileCueStatus">WAITING FOR MASTER</strong></div>
+      <button id="mobileNoteMenuToggle" class="mobile-note-menu-toggle" type="button" aria-expanded="false" aria-controls="mobileNoteMenu" aria-label="Change selected notes">☰ NOTES</button>
+      <aside id="mobileNoteMenu" class="mobile-note-menu" hidden aria-labelledby="mobileNoteMenuTitle">
+        <div class="mobile-note-menu-header"><h2 id="mobileNoteMenuTitle">Change notes</h2><button id="mobileCancelNotes" type="button" aria-label="Cancel note changes">×</button></div>
+        <p>Select your notes. The song keeps playing.</p>
+        <div id="mobileEditNoteChoices" class="mobile-note-choices"></div>
+        <button id="mobileApplyNotes" type="button" disabled>APPLY NOTES</button>
+      </aside>
     </div>
   </section>
   <section class="join-session-page" id="joinSessionPage" hidden aria-labelledby="joinSessionHeading">

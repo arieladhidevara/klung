@@ -16,8 +16,9 @@ export function sessionRoute(pathname,search=''){
 }
 export function sessionUrl(origin,code){
   if(!isFourDigitCode(code))throw new Error('Session code must have four digits.');
-  return new URL('/joinsession/'+code,origin).toString();
+  return new URL('/'+code,origin).toString();
 }
+export function joinSessionUrl(origin){return new URL('/joinsession',origin).toString();}
 export function newSessionCode(getValues=bytes=>crypto.getRandomValues(bytes)){
   // Rejection sampling avoids favoring some codes when mapping random bytes.
   const max=Math.floor(0x100000000/10000)*10000,bytes=new Uint32Array(1);
@@ -38,8 +39,8 @@ export function findSessionMaster(presences,expectedKey=''){
   return {status:'found',...candidates[0]};
 }
 
-export function isLegacyShortSessionPath(pathname){
-  return /^\/[0-9]{4}\/?$/.test(String(pathname||''));
+export function isLegacyJoinSessionPath(pathname){
+  return /^\/joinsession\/[0-9]{4}\/?$/.test(String(pathname||''));
 }
 // New players should leave a non-existent room, but not get kicked out if
 // a previously discovered master briefly disconnects during a performance.

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {
   isFourDigitCode,sessionRoute,sessionUrl,newSessionCode,findSessionMaster,
-  isLegacyShortSessionPath,createMissingSessionGuard
+  joinSessionUrl,isLegacyJoinSessionPath,createMissingSessionGuard
 } from '../src/session-routing.js';
 
-test('QR and typed join codes navigate to identical clean room URLs',()=>{
+test('Public join link is permanent while typed codes open clean room URLs',()=>{
   const base='https://klung-one.vercel.app';
-  assert.equal(sessionUrl(base,'1234'),base+'/joinsession/1234');
-  assert.equal(sessionUrl(base,'0007'),base+'/joinsession/0007');
+  assert.equal(joinSessionUrl(base),base+'/joinsession');
+  assert.equal(sessionUrl(base,'1234'),base+'/1234');
+  assert.equal(sessionUrl(base,'0007'),base+'/0007');
   assert.deepEqual(sessionRoute('/joinsession/1234'),{
     isJoinPage:false,isPlayer:true,code:'1234',key:''
   });
@@ -18,8 +19,8 @@ test('QR and typed join codes navigate to identical clean room URLs',()=>{
     isJoinPage:false,isPlayer:true,code:'1234',key:''
   });
   assert.equal(sessionRoute('/0007/').code,'0007');
-  assert.equal(isLegacyShortSessionPath('/1234'),true);
-  assert.equal(isLegacyShortSessionPath('/joinsession/1234'),false);
+  assert.equal(isLegacyJoinSessionPath('/1234'),false);
+  assert.equal(isLegacyJoinSessionPath('/joinsession/1234'),true);
   assert.deepEqual(sessionRoute('/joinsession'),{
     isJoinPage:true,isPlayer:false,code:'',key:''
   });
@@ -119,4 +120,21 @@ test('Connection loss prevents an incorrect not-found redirect',()=>{
   });
   guard.start();connected=false;callback();
   assert.equal(redirects,0);
+});
+
+test('Host QR and copy field use the public URL; players submit to their room',async()=>{
+  const source=await readFile(new URL('../src/live-session.js',import.meta.url),'utf8');
+  assert.match(source,/function joinUrl\(\)\{return joinSessionUrl\(location.origin\)\}/);
+  assert.match(source,/liveSessionLink'\)\.value=url/);
+  assert.match(source,/QRCode\.toCanvas\(\$\('#liveSessionQr'\),url/);
+  assert.match(source,/location\.assign\(sessionUrl\(location.origin,value\)\)/);
+});
+test('Live note menu updates only selection and not playback transport',async()=>{
+  const source=await readFile(new URL('../src/live-session.js',import.meta.url),'utf8');
+  const apply=source.split('function applyMobileNoteMenu(){')[1].split('function showMobilePicker(){')[0];
+  assert.match(apply,/mobileSelection=new Set\(draftSelection\)/);
+  assert.match(apply,/saveReadyNotes\(\)/);
+  assert.match(apply,/updateOwnPresence\(\)/);
+  assert.match(apply,/sendFromPlayer\('ready'/);
+  assert.doesNotMatch(apply,/mobileTransport\s*=|readyMobile\(|requestAnimationFrame\(|requestFullscreen\(/);
 });

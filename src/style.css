@@ -255,3 +255,17 @@ body.mobile-record-mode .mobile-record-screen .key.black{
 .join-session-card form>button:hover{background:#ffe298}
 body.join-session-mode{overflow:hidden;background:#0d1715}
 body.join-session-mode #app>header,body.join-session-mode #app>main,body.join-session-mode #liveSessionModal{display:none}
+
+/* Keep the live timeline running while a player edits their own notes. */
+.mobile-note-menu-toggle{position:absolute;z-index:5;top:max(10px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));min-height:40px;padding:0 11px;border:1px solid #52615d;border-radius:8px;background:#14211fee;color:#eef5f1;font:800 10px 'DM Sans',sans-serif;letter-spacing:.4px;cursor:pointer}
+.mobile-note-menu{position:absolute;z-index:6;top:0;right:0;bottom:0;width:min(340px,94%);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;padding:max(18px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) 16px;background:#14211ff5;border-left:1px solid #52615d;box-shadow:-12px 0 30px #0007}
+.mobile-note-menu[hidden]{display:none!important}
+.mobile-note-menu-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mobile-note-menu-header h2{margin:0;font:600 25px 'Outfit',sans-serif}
+.mobile-note-menu-header button{width:42px;height:42px;border:1px solid #52615d;border-radius:8px;background:transparent;color:#eef5f1;font-size:25px}
+.mobile-note-menu p{font-size:12px;color:#9fb1aa}
+.mobile-note-menu .mobile-note-choices{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:18px 0}
+.mobile-note-menu .mobile-note-choice{min-height:62px;font-size:19px}
+#mobileApplyNotes{width:100%;min-height:48px;border:0;border-radius:8px;background:#ffcf52;color:#15201d;font-weight:900;letter-spacing:.8px}
+#mobileApplyNotes:disabled{opacity:.35}
+@media(max-width:420px){.mobile-cue-status{left:12px;transform:none;max-width:calc(100% - 110px);overflow:hidden;text-overflow:ellipsis}.mobile-cue-status strong{overflow:hidden;text-overflow:ellipsis}}
