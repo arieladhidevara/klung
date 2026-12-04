@@ -1,7 +1,7 @@
 import { cueLabel } from './cue-label.js';
 import QRCode from 'qrcode';
 import {createRealtimeHub,realtimeConfigured} from './realtime-hub.js';
-import {sessionRoute,newSessionCode,sessionUrl,findSessionMaster,isFourDigitCode,isLegacyShortSessionPath,createMissingSessionGuard} from './session-routing.js';
+import {sessionRoute,newSessionCode,sessionUrl,findSessionMaster,isFourDigitCode,joinSessionUrl,isLegacyJoinSessionPath,createMissingSessionGuard} from './session-routing.js';
 import {deliverSnapshotWithFallback} from './snapshot-delivery.js';
 import {canonicalJson} from './canonical-json.js';
 
@@ -85,9 +85,10 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     return mobileSelection.size>0;
   }
 
-  function joinUrl(sessionCode){return sessionUrl(location.origin,sessionCode)}
+  function joinUrl(){return joinSessionUrl(location.origin)}
   function showConnectionError(message){
     if(role==='mobile'){
+      closeMobileNoteMenu();
       $('#mobileConnect').hidden=false;$('#mobileNotePicker').hidden=true;$('#mobileCue').hidden=true;
       $('#mobileConnectTitle').textContent='Could not connect';$('#mobileConnectText').textContent=message;
       $('#mobileReconnect').hidden=false;
@@ -227,6 +228,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
         $('#mobileConnectTitle').textContent='Reconnecting…';
         $('#mobileConnectText').textContent='Trying to reach the session relay.';
       }else if(!$('#mobileCue').hidden&&!mobileTransport.playing){
+        closeMobileNoteMenu();
         $('#mobileCue').hidden=true;$('#mobileConnect').hidden=false;
         $('#mobileConnectTitle').textContent='Reconnecting…';
         $('#mobileConnectText').textContent='Song is saved locally. Restoring master controls.';
@@ -289,6 +291,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
          data.version===snapshotVersion||data.version===expectedSnapshotVersion)return;
       // A new song replaces the cached notes, but players keep their assigned pitches.
       expectedSnapshotVersion=data.version;
+      closeMobileNoteMenu();
       snapshot=null;download=null;pendingTransport=null;clockSamples=[];
       mobileTransport={playing:false,position:0,executeAt:0,playbackRate:1,status:'Updating song'};
       $('#mobileCue').hidden=true;$('#mobileNotePicker').hidden=true;$('#mobileConnect').hidden=false;
@@ -475,7 +478,7 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     try{
       const credentials=await createMasterKey();signer=credentials.signer;publicKey=credentials.publicKey;
       await connect(code);
-      const url=joinUrl(code);
+      const url=joinUrl();
       $('#liveSessionCode').textContent=code;
       $('#liveSessionLink').value=url;
       $('#liveSessionModal').hidden=false;$('#hostSession').classList.add('active');
@@ -542,13 +545,65 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
     renderMasterPlayers();
   }
 
+  let draftSelection=null;
+  function closeMobileNoteMenu({focus=false}={}){
+    draftSelection=null;
+    $('#mobileNoteMenu').hidden=true;
+    $('#mobileNoteMenuToggle').setAttribute('aria-expanded','false');
+    if(focus)$('#mobileNoteMenuToggle').focus();
+  }
+  function fillMobileNoteChoices(choices,selection,action){
+    const counts=new Map();
+    for(const note of snapshot.notes)counts.set(note.pitch,(counts.get(note.pitch)||0)+1);
+    const pitches=Array.isArray(allPitches)&&allPitches.length?[...allPitches]:[...counts.keys()].sort((a,b)=>a-b);
+    const available=new Set(pitches);
+    for(const pitch of selection)if(!available.has(pitch))selection.delete(pitch);
+    action.disabled=!selection.size;
+    choices.replaceChildren(...pitches.map(pitch=>{
+      const count=counts.get(pitch)||0,button=document.createElement('button');
+      button.type='button';button.className='mobile-note-choice';
+      button.classList.toggle('unused',!count);
+      button.style.setProperty('--note-color',noteColors[pitch%12]);
+      button.style.setProperty('--note-ink',noteInk(pitch));
+      button.dataset.pitch=String(pitch);
+      button.innerHTML=`${displayedName(pitch)}<small>${count} NOTES</small>`;
+      const reflect=()=>{
+        button.classList.toggle('selected',selection.has(pitch));
+        button.setAttribute('aria-pressed',String(selection.has(pitch)));
+        action.disabled=!selection.size;
+      };
+      button.onclick=()=>{selection.has(pitch)?selection.delete(pitch):selection.add(pitch);reflect()};
+      reflect();return button;
+    }));
+  }
+  function openMobileNoteMenu(){
+    if(!snapshot||$('#mobileCue').hidden)return;
+    draftSelection=new Set(mobileSelection);
+    fillMobileNoteChoices($('#mobileEditNoteChoices'),draftSelection,$('#mobileApplyNotes'));
+    $('#mobileNoteMenu').hidden=false;
+    $('#mobileNoteMenuToggle').setAttribute('aria-expanded','true');
+    $('#mobileCancelNotes').focus();
+  }
+  function applyMobileNoteMenu(){
+    if(!snapshot||!draftSelection?.size)return;
+    mobileSelection=new Set(draftSelection);
+    saveReadyNotes();
+    updateOwnPresence();
+    sendFromPlayer('ready',{pitches:[...mobileSelection]});
+    closeMobileNoteMenu({focus:true});
+    // Do not reset transport, request fullscreen, or restart the animation loop.
+  }
   function showMobilePicker(){
-    if(!snapshot)return;$('#mobileConnect').hidden=true;$('#mobileCue').hidden=true;$('#mobileNotePicker').hidden=false;const choices=$('#mobileNoteChoices'),counts=new Map();for(const note of snapshot.notes)counts.set(note.pitch,(counts.get(note.pitch)||0)+1);const pitches=Array.isArray(allPitches)&&allPitches.length?[...allPitches]:[...counts.keys()].sort((a,b)=>a-b),available=new Set(pitches);mobileSelection=new Set([...mobileSelection].filter(pitch=>available.has(pitch)));$('#mobileReady').disabled=!mobileSelection.size;choices.replaceChildren(...pitches.map(pitch=>{const count=counts.get(pitch)||0,button=document.createElement('button');button.type='button';button.className='mobile-note-choice';button.classList.toggle('selected',mobileSelection.has(pitch));button.classList.toggle('unused',!count);button.style.setProperty('--note-color',noteColors[pitch%12]);button.style.setProperty('--note-ink',noteInk(pitch));button.dataset.pitch=String(pitch);button.innerHTML=`${displayedName(pitch)}<small>${count} NOTES</small>`;button.onclick=()=>{mobileSelection.has(pitch)?mobileSelection.delete(pitch):mobileSelection.add(pitch);button.classList.toggle('selected',mobileSelection.has(pitch));$('#mobileReady').disabled=!mobileSelection.size};return button}))
+    if(!snapshot)return;
+    closeMobileNoteMenu();
+    $('#mobileConnect').hidden=true;$('#mobileCue').hidden=true;$('#mobileNotePicker').hidden=false;
+    fillMobileNoteChoices($('#mobileNoteChoices'),mobileSelection,$('#mobileReady'));
   }
 
   async function readyMobile({restored=false}={}){
     if(!mobileSelection.size||!snapshot)return;
     saveReadyNotes();
+    closeMobileNoteMenu();
     $('#mobileNotePicker').hidden=true;$('#mobileConnect').hidden=true;$('#mobileCue').hidden=false;
     setMobileStatus(restored?'SYNCING WITH MASTER':liveConnected()?'WAITING FOR MASTER':'OFFLINE');
     updateOwnPresence();
@@ -624,12 +679,16 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
   async function initMobile(){
     document.body.classList.add('mobile-player-mode');
     $('#mobilePlayer').hidden=false;$('#mobileReady').onclick=readyMobile;
+    $('#mobileNoteMenuToggle').onclick=()=>$('#mobileNoteMenu').hidden?openMobileNoteMenu():closeMobileNoteMenu({focus:true});
+    $('#mobileCancelNotes').onclick=()=>closeMobileNoteMenu({focus:true});
+    $('#mobileApplyNotes').onclick=applyMobileNoteMenu;
+    $('#mobileNoteMenu').addEventListener('keydown',event=>{if(event.key==='Escape')closeMobileNoteMenu({focus:true})});
     $('#mobileReconnect').onclick=()=>{room?.reconnect();$('#mobileReconnect').hidden=true};
     if(!joinCode){showConnectionError('Invalid session code. Enter the four-digit code shown by the master.');return}
     if(!realtimeConfigured()){showConnectionError('Realtime relay has not been configured on this deployment.');return}
     role='mobile';code=joinCode;
-    // Old /1234 bookmarks still join, but the visible URL is canonical.
-    if(isLegacyShortSessionPath(location.pathname))history.replaceState(null,'',sessionUrl(location.origin,joinCode));
+    // Old /joinsession/1234 bookmarks still work; keep the actual room at /1234.
+    if(isLegacyJoinSessionPath(location.pathname))history.replaceState(null,'',sessionUrl(location.origin,joinCode)+location.search+location.hash);
     try{
       if(joinKey)verifier=await createVerifier(joinKey);
       await connect(joinCode);
@@ -692,7 +751,8 @@ export function createLiveSession({getSnapshot,getPosition,getPlaybackRate,isPla
         input.focus();
         return;
       }
-      // Same path used by the master QR. The player discovers the master key
+      // The QR opens the join page; submitting the code opens the actual room.
+      // The player discovers the master key
       // through live Presence; no extra URL parameters are required.
       location.assign(sessionUrl(location.origin,value));
     });
