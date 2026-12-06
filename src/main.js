@@ -1,3 +1,4 @@
+import { withAudioTimeout, createAudioWatchdog } from './audio-lifecycle.js';
 import './style.css';
 import { BasicPitch, outputToNotesPoly, noteFramesToTime } from '@spotify/basic-pitch';
 import { Midi } from '@tonejs/midi';
@@ -43,6 +44,9 @@ let backingUrl=null,backingName='',backingDuration=0,backingOffset=0,backingPlay
 let sourceMediaAsset=null,backingMediaAsset=null,liveSession=null,pendingPlayTimer=null,pendingPlayPosition=0,lastLiveSyncAt=0;
 let recording=false,recordingPlaying=false,recordPosition=0,recordStartedAt=0,recordedNotes=[],recordingSnapshot=null;
 let recordingBackingPlayPending=false,recordingBackingPlayToken=0;
+let preparingPlayback=false,playbackGeneration=0,pendingBackingLoad=null;
+const mediaPlayRequests=new WeakMap(),audioWatchdog=createAudioWatchdog();
+const playbackMedia=()=>[$('#audio'),$('#backingAudio')];
 const pressedKeyboard=new Map();
 const touchPianoPointers=new Map();
 let mobileRecordingMode=false,mobileRecordOwnsFullscreen=false;
@@ -144,7 +148,13 @@ function extractSinglePressMelody(rawEvents,onsets,audioDuration){
   return folded.filter(note=>note.start<tailStart||established.has(note.pitch%12));
 }
 let audioContext;
-function context(){return audioContext ||= new (window.AudioContext||window.webkitAudioContext)()}
+function context(){
+  if(!audioContext){
+    audioContext=new (window.AudioContext||window.webkitAudioContext)();
+    audioContext.addEventListener('statechange',()=>console.info('[Klung audio] context:',audioContext.state));
+  }
+  return audioContext;
+}
 let mediaGraph=null;
 function ensureMediaGraph(){
   if(mediaGraph)return mediaGraph;
@@ -155,8 +165,8 @@ function ensureMediaGraph(){
 }
 function updateMediaGains(){
   if(!mediaGraph)return;const volume=Number($('#volume').value);
-  mediaGraph.primaryGain.gain.value=isAudio&&!pianoMuted?volume:0;
-  mediaGraph.backingGain.gain.value=backingUrl?volume:0;
+  mediaGraph.primaryGain.gain.value=!preparingPlayback&&isAudio&&!pianoMuted?volume:0;
+  mediaGraph.backingGain.gain.value=!preparingPlayback&&backingUrl?volume:0;
 }
 async function resampleForBasicPitch(buffer){
   const targetRate=22050;
@@ -170,12 +180,12 @@ async function resampleForBasicPitch(buffer){
   source.start(0);
   return output.startRendering();
 }
-function beep(n,when=0,d=.21){if(pianoMuted)return;const a=context(),osc=a.createOscillator(),gain=a.createGain();osc.type='sine';osc.frequency.value=freq(n);gain.gain.setValueAtTime(0.0001,a.currentTime+when);gain.gain.exponentialRampToValueAtTime(.12*Number($('#volume').value)+.001,a.currentTime+when+.02);gain.gain.exponentialRampToValueAtTime(.0001,a.currentTime+when+Math.max(.12,d));osc.connect(gain);gain.connect(a.destination);if(exportAudioDestination)gain.connect(exportAudioDestination);osc.start(a.currentTime+when);osc.stop(a.currentTime+when+Math.max(.13,d)+.03)}
+function beep(n,when=0,d=.21){if(pianoMuted)return;const a=context(),osc=a.createOscillator(),gain=a.createGain();osc.type='sine';osc.frequency.value=freq(n);gain.gain.setValueAtTime(0.0001,a.currentTime+when);gain.gain.exponentialRampToValueAtTime(.12*Number($('#volume').value)+.001,a.currentTime+when+.02);gain.gain.exponentialRampToValueAtTime(.0001,a.currentTime+when+Math.max(.12,d));osc.connect(gain);gain.connect(a.destination);if(exportAudioDestination)gain.connect(exportAudioDestination);osc.onended=()=>{osc.disconnect();gain.disconnect()};osc.start(a.currentTime+when);osc.stop(a.currentTime+when+Math.max(.13,d)+.03)}
 function startKeyboardVoice(pitch){
   if(pianoMuted)return null;
   const audio=context(),oscillator=audio.createOscillator(),gain=audio.createGain(),now=audio.currentTime;
   oscillator.type='sine';oscillator.frequency.value=freq(pitch);gain.gain.setValueAtTime(.0001,now);gain.gain.exponentialRampToValueAtTime(.14*Number($('#volume').value)+.001,now+.018);
-  oscillator.connect(gain).connect(audio.destination);oscillator.start(now);return {oscillator,gain,stopped:false};
+  oscillator.connect(gain).connect(audio.destination);oscillator.onended=()=>{oscillator.disconnect();gain.disconnect()};oscillator.start(now);return {oscillator,gain,stopped:false};
 }
 function stopKeyboardVoice(voice){
   if(!voice||voice.stopped)return;voice.stopped=true;const audio=context(),now=audio.currentTime;
@@ -190,7 +200,7 @@ async function assetFromFile(file){return {name:file.name,type:file.type||'appli
 function assetToDataUrl(asset){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error||new Error('Could not package media.'));reader.readAsDataURL(new Blob([asset.bytes],{type:asset.type}))})}
 async function assetFromPayload(payload){if(!payload?.dataUrl)return null;const response=await fetch(payload.dataUrl);return {name:String(payload.name||'media'),type:String(payload.type||response.headers.get('content-type')||'application/octet-stream'),bytes:await response.arrayBuffer()}}
 function clearSourceMedia(){
-  const media=$('#audio');media.pause();media.removeAttribute('src');media.load();if(audioUrl)URL.revokeObjectURL(audioUrl);audioUrl=null;sourceMediaAsset=null;isAudio=false;updateMediaGains();
+  const media=$('#audio');cancelMediaPlay(media);media.removeAttribute('src');media.load();if(audioUrl)URL.revokeObjectURL(audioUrl);audioUrl=null;sourceMediaAsset=null;isAudio=false;updateMediaGains();
 }
 function attachSourceAsset(asset){
   if(audioUrl)URL.revokeObjectURL(audioUrl);sourceMediaAsset=asset;audioUrl=URL.createObjectURL(new Blob([asset.bytes],{type:asset.type}));$('#audio').src=audioUrl;$('#audio').volume=mediaGraph?1:Number($('#volume').value);$('#audio').preservesPitch=true;isAudio=true;
@@ -206,23 +216,68 @@ function updateBackingControls(){
   const lengthInput=$('#backingLength');$('#backingName').textContent=backingUrl?backingName:'NO BACKSOUND';$('#backingName').title=backingUrl?`${backingName} · ${backingPlaybackRate.toFixed(2)}× speed`:'';$('#recordBackingLabel').textContent=backingUrl?backingName.slice(0,28):'Upload backsound';$('#mobileRecordBackingName').textContent=backingUrl?backingName:'NO BACKSOUND';$('#mobileRecordBackingName').title=backingUrl?backingName:'';$('#backingOffset').value=backingOffset.toFixed(2);lengthInput.value=backingUrl?backingTimelineDuration().toFixed(2):'0';lengthInput.min=backingUrl?(backingDuration/4).toFixed(2):'.25';lengthInput.max=backingUrl?(backingDuration*4).toFixed(2):'';for(const id of ['backingRemove','backingNudgeBack','backingNudgeForward','backingLength','backingResetSize'])$('#'+id).disabled=!backingUrl;syncMuteButton();
 }
 function clearBackingTrack(recalculate=true){
-  const media=$('#backingAudio');media.pause();media.removeAttribute('src');media.load();if(backingUrl)URL.revokeObjectURL(backingUrl);
+  const media=$('#backingAudio');cancelBackingLoad();cancelMediaPlay(media);media.removeAttribute('src');media.load();if(backingUrl)URL.revokeObjectURL(backingUrl);
   backingUrl=null;backingName='';backingDuration=0;backingOffset=0;backingPlaybackRate=1;backingMediaAsset=null;updateBackingControls();updateMediaGains();if(recalculate)recalculateDuration();
 }
 function setMediaPosition(media,timeline,offset=0,timelineRate=1,forcePosition=true){
   if(!media.src)return false;const mediaTime=(timeline-offset)*timelineRate;media.playbackRate=timelineRate*playbackSpeed;
-  if(mediaTime<0||!Number.isFinite(media.duration)||mediaTime>=media.duration){media.pause();return false}
+  if(mediaTime<0||!Number.isFinite(media.duration)||mediaTime>=media.duration){cancelMediaPlay(media);return false}
   const drift=Math.abs(media.currentTime-mediaTime);
   // Do not repeatedly seek a paused media element while play() is still pending.
   // In particular, Safari can delay the start of backed audio after a user gesture.
   if(forcePosition||drift>.7)media.currentTime=Math.max(0,mediaTime);return true;
 }
+function cancelMediaPlay(media){
+  mediaPlayRequests.delete(media);media.pause();
+}
+function playbackFailure(error){
+  console.warn('[Klung audio] playback failed',error);
+  if(!playing||exporting)return;
+  pause();$('#info').textContent='Audio playback stopped. Press Play to reconnect audio. '+(error?.message||'');
+}
+function requestMediaPlay(media){
+  if(mediaPlayRequests.has(media)||!media.paused)return;
+  const request={};mediaPlayRequests.set(media,request);
+  let result;
+  try{result=media.play()}catch(error){result=Promise.reject(error)}
+  Promise.resolve(result).then(()=>{
+    if(mediaPlayRequests.get(media)===request)mediaPlayRequests.delete(media);
+  },error=>{
+    if(mediaPlayRequests.get(media)!==request)return;
+    mediaPlayRequests.delete(media);
+    console.warn('[Klung audio] media play rejected',media.id,error);
+    if(error?.name==='NotAllowedError')playbackFailure(error);
+    else if(!exporting)$('#info').textContent='Audio interrupted; checking playback…';
+  });
+}
 function syncTimelineMedia(timeline,shouldPlay,forcePosition=true){
-  const primaryReady=isAudio&&setMediaPosition($('#audio'),timeline,0,1,forcePosition),backingReady=Boolean(backingUrl)&&setMediaPosition($('#backingAudio'),timeline,backingOffset,backingPlaybackRate,forcePosition);
-  for(const [media,ready] of [[$('#audio'),primaryReady],[$('#backingAudio'),backingReady]]){
-    if(shouldPlay&&ready&&media.paused)media.play().catch(error=>{if(!exporting)$('#info').textContent='Playback blocked: '+error.message});
-    else if((!shouldPlay||!ready)&&!media.paused)media.pause();
+  if(preparingPlayback)return;
+  for(const [media,enabled,offset,rate] of [[$('#audio'),isAudio,0,1],[$('#backingAudio'),Boolean(backingUrl),backingOffset,backingPlaybackRate]]){
+    if(!shouldPlay&&mediaPlayRequests.has(media))cancelMediaPlay(media);
+    const pending=mediaPlayRequests.has(media);
+    const ready=enabled&&(pending&&shouldPlay&&!forcePosition?true:setMediaPosition(media,timeline,offset,rate,forcePosition));
+    if(shouldPlay&&ready)requestMediaPlay(media);
+    else if(!media.paused||pending)cancelMediaPlay(media);
   }
+}
+function expectedPlaybackMedia(timeline){
+  const backing=$('#backingAudio'),primary=$('#audio');
+  if(backingUrl&&timeline>=backingOffset&&timeline<backingOffset+backingTimelineDuration()&&!backing.ended)return backing;
+  if(isAudio&&timeline>=0&&timeline<sourceDuration&&!primary.ended)return primary;
+  return null;
+}
+function checkAudioHealth(now){
+  if(!playing||exporting)return;
+  const media=expectedPlaybackMedia(time);
+  const needsContext=Boolean(media)||(!isAudio&&!pianoMuted);
+  if(!needsContext){audioWatchdog.reset();return}
+  const healthy=context().state==='running'&&(!media||(!media.paused&&media.readyState>=2));
+  const action=audioWatchdog.sample(now,media,media?media.currentTime:context().currentTime,healthy);
+  if(action==='recover'){
+    console.warn('[Klung audio] stalled; attempting recovery',{context:context().state,media:media?.id,time,readyState:media?.readyState});
+    if(context().state!=='running')withAudioTimeout(context().resume(),1500,'Audio context recovery timed out').catch(error=>console.warn('[Klung audio]',error));
+    if(media){cancelMediaPlay(media);requestMediaPlay(media)}
+  }else if(action==='stop')playbackFailure(new Error('Audio did not recover.'));
 }
 // One media clock for recording and playback. The backing track is authoritative
 // whenever it covers the timeline, including while play() is starting/buffering.
@@ -278,12 +333,39 @@ function syncRecordingBacking(timeline,shouldPlay,forcePosition=true){
     });
   }else if(!ready&&!media.paused)media.pause();
 }
+function cancelBackingLoad(){
+  const pending=pendingBackingLoad;
+  if(pending){pendingBackingLoad=null;pending.cancel()}
+}
 async function attachBackingAsset(asset){
-  const media=$('#backingAudio'),nextUrl=URL.createObjectURL(new Blob([asset.bytes],{type:asset.type})),previous={url:backingUrl,name:backingName,duration:backingDuration,playbackRate:backingPlaybackRate,asset:backingMediaAsset};media.pause();
+  cancelBackingLoad();
+  const media=$('#backingAudio'),nextUrl=URL.createObjectURL(new Blob([asset.bytes],{type:asset.type})),previous={url:backingUrl,name:backingName,duration:backingDuration,playbackRate:backingPlaybackRate,asset:backingMediaAsset};
+  cancelMediaPlay(media);
+  let cleanup=()=>{},rejectLoad;
+  const operation={cancel:()=>{cleanup();URL.revokeObjectURL(nextUrl);rejectLoad?.(new Error('Backsound load superseded.'))}};
+  pendingBackingLoad=operation;
   try{
-    const metadataReady=new Promise((resolve,reject)=>{const loaded=()=>{cleanup();resolve()};const failed=()=>{cleanup();reject(new Error('This file has no browser-decodable audio track.'))};const cleanup=()=>{media.removeEventListener('loadedmetadata',loaded);media.removeEventListener('error',failed)};media.addEventListener('loadedmetadata',loaded);media.addEventListener('error',failed)});media.src=nextUrl;media.load();await metadataReady;
-    if(previous.url)URL.revokeObjectURL(previous.url);backingUrl=nextUrl;backingName=asset.name;backingDuration=media.duration;backingPlaybackRate=1;backingMediaAsset=asset;media.playbackRate=playbackSpeed;media.preservesPitch=true;updateBackingControls();recalculateDuration();updateMediaGains();syncTimelineMedia(time,playing);return true;
-  }catch(error){URL.revokeObjectURL(nextUrl);backingUrl=previous.url;backingName=previous.name;backingDuration=previous.duration;backingPlaybackRate=previous.playbackRate;backingMediaAsset=previous.asset;if(previous.url){media.src=previous.url;media.load();media.playbackRate=backingPlaybackRate*playbackSpeed}else{media.removeAttribute('src');media.load()}throw error}
+    const metadataReady=new Promise((resolve,reject)=>{
+      rejectLoad=reject;
+      const loaded=()=>{cleanup();resolve()};
+      const failed=()=>{cleanup();reject(new Error('This file has no browser-decodable audio track.'))};
+      cleanup=()=>{media.removeEventListener('loadedmetadata',loaded);media.removeEventListener('error',failed)};
+      media.addEventListener('loadedmetadata',loaded);media.addEventListener('error',failed);
+    });
+    media.src=nextUrl;media.load();
+    await withAudioTimeout(metadataReady,12000,'Backsound loading timed out. Try loading the audio again.');
+    if(pendingBackingLoad!==operation)throw new Error('Backsound load superseded.');
+    if(!Number.isFinite(media.duration)||media.duration<=0)throw new Error('Invalid backsound duration.');
+    if(previous.url)URL.revokeObjectURL(previous.url);
+    backingUrl=nextUrl;backingName=asset.name;backingDuration=media.duration;backingPlaybackRate=1;backingMediaAsset=asset;media.playbackRate=playbackSpeed;media.preservesPitch=true;updateBackingControls();recalculateDuration();updateMediaGains();syncTimelineMedia(time,playing);return true;
+  }catch(error){
+    if(pendingBackingLoad===operation){
+      URL.revokeObjectURL(nextUrl);backingUrl=previous.url;backingName=previous.name;backingDuration=previous.duration;backingPlaybackRate=previous.playbackRate;backingMediaAsset=previous.asset;
+      if(previous.url){media.src=previous.url;media.load();media.playbackRate=backingPlaybackRate*playbackSpeed}else{media.removeAttribute('src');media.load()}
+      updateBackingControls();updateMediaGains();
+    }
+    throw error;
+  }finally{cleanup();if(pendingBackingLoad===operation)pendingBackingLoad=null}
 }
 async function loadBackingFile(file){
   if(!file)return;const isMedia=/^(audio|video)\//.test(file.type)||/\.(mp3|wav|ogg|m4a|mp4|aac|webm|mov)$/i.test(file.name);if(!isMedia){$('#info').textContent='Choose an audio or video file for the backing track.';return}
@@ -352,25 +434,50 @@ const rawEvents=outputToNotesPoly(
 notes=extractSinglePressMelody(rawEvents,onsets,duration);
 finishLoad(`Ready · ${notes.length} notes.`);
 }catch(err){console.error(err);$('#info').textContent='Could not load file: '+(err?.message||err);$('#meterBar').style.width='0%';}}
-function syncPlayButtons(){const label=pendingPlayTimer?'…':playing?'Ⅱ':'▶';$('#play').textContent=label;const livePlay=$('#editorPlay');if(livePlay)livePlay.textContent=label}
+function syncPlayButtons(){const label=preparingPlayback||pendingPlayTimer?'…':playing?'Ⅱ':'▶';$('#play').textContent=label;const livePlay=$('#editorPlay');if(livePlay)livePlay.textContent=label}
 function pause(broadcast=true){
+  playbackGeneration++;
+  if(preparingPlayback){preparingPlayback=false;for(const media of playbackMedia())cancelMediaPlay(media);updateMediaGains()}
   if(pendingPlayTimer){clearTimeout(pendingPlayTimer);pendingPlayTimer=null;time=pendingPlayPosition}
-  if(playing){const mediaPosition=mediaTimelinePosition();time=Math.min(duration,mediaPosition??initialTime+(performance.now()-startedAt)/1000*playbackSpeed)}playing=false;syncTimelineMedia(time,false);syncPlayButtons();if(broadcast)liveSession?.broadcastPause(time);
+  if(playing){const mediaPosition=mediaTimelinePosition();time=Math.min(duration,mediaPosition??initialTime+(performance.now()-startedAt)/1000*playbackSpeed)}
+  playing=false;audioWatchdog.reset();for(const media of playbackMedia())cancelMediaPlay(media);syncTimelineMedia(time,false);syncPlayButtons();if(broadcast)liveSession?.broadcastPause(time);
 }
 function startPlaybackAt(position,executeAt=Date.now()){
-  pendingPlayTimer=null;const late=Math.max(0,(Date.now()-executeAt)/1000);time=clamp(position+late*playbackSpeed,0,duration);playing=true;initialTime=time;startedAt=performance.now();lastLiveSyncAt=startedAt;lastMediaMaintenanceAt=startedAt;rebuildPlayedQueue(time);syncTimelineMedia(time,true,true);syncPlayButtons();$('#liveSessionModal').hidden=true;
+  pendingPlayTimer=null;const late=Math.max(0,(Date.now()-executeAt)/1000);time=clamp(position+late*playbackSpeed,0,duration);playing=true;audioWatchdog.reset();initialTime=time;startedAt=performance.now();lastLiveSyncAt=startedAt;lastMediaMaintenanceAt=startedAt;rebuildPlayedQueue(time);syncTimelineMedia(time,true,true);syncPlayButtons();$('#liveSessionModal').hidden=true;
 }
 async function play(){
-  if(!notes.length||exporting)return;if(playing||pendingPlayTimer){pause();return}
-  try{ensureMediaGraph();$('#audio').volume=$('#backingAudio').volume=1;await Promise.race([context().resume(),new Promise(resolve=>setTimeout(resolve,250))])}catch(error){console.warn('Could not prepare audio playback',error)}
-  if(time>=duration-.05){time=0;q.clear()}const scheduled=liveSession?.preparePlay(time);
-  if(scheduled?.blocked){$('#info').textContent=scheduled.message;liveSession.show();return}
-  if(scheduled?.executeAt){pendingPlayPosition=time;pendingPlayTimer=setTimeout(()=>startPlaybackAt(pendingPlayPosition,scheduled.executeAt),Math.max(0,scheduled.executeAt-Date.now()));syncPlayButtons();$('#info').textContent='Everyone starts together in a moment…';return}
+  if(!notes.length||exporting)return;if(playing||pendingPlayTimer||preparingPlayback){pause();return}
+  if(time>=duration-.05){time=0;q.clear()}
+  const generation=++playbackGeneration;preparingPlayback=true;syncPlayButtons();
+  try{
+    ensureMediaGraph();$('#audio').volume=$('#backingAudio').volume=1;updateMediaGains();
+    // Invoke resume and play synchronously inside the user's gesture. Reuse these
+    // exact media elements at the scheduled start; keep the warm-up inaudible.
+    const ctx=context(),warmup=[ctx.resume()];
+    for(const [media,enabled] of [[$('#audio'),isAudio],[$('#backingAudio'),Boolean(backingUrl)]]){
+      if(!enabled)continue;
+      if(media.ended)media.currentTime=0;
+      warmup.push(Promise.resolve(media.play()));
+    }
+    await withAudioTimeout(Promise.all(warmup),2500,'Audio preparation timed out.');
+    if(generation!==playbackGeneration)return;
+    if(ctx.state!=='running')throw new Error('Audio context is not running.');
+  }catch(error){
+    if(generation!==playbackGeneration)return;
+    console.warn('[Klung audio] preparation failed',error);pause();$('#info').textContent='Audio is not ready. Press Play to try again. '+(error?.message||'');return;
+  }
+  if(generation!==playbackGeneration)return;
+  for(const media of playbackMedia())cancelMediaPlay(media);
+  preparingPlayback=false;updateMediaGains();syncTimelineMedia(time,false);
+  const scheduled=liveSession?.preparePlay(time);
+  if(scheduled?.blocked){syncPlayButtons();$('#info').textContent=scheduled.message;liveSession.show();return}
+  if(scheduled?.executeAt){pendingPlayPosition=time;pendingPlayTimer=setTimeout(()=>{if(generation===playbackGeneration)startPlaybackAt(pendingPlayPosition,scheduled.executeAt)},Math.max(0,scheduled.executeAt-Date.now()));syncPlayButtons();$('#info').textContent='Everyone starts together in a moment…';return}
   startPlaybackAt(time);
 }
 function rebuildPlayedQueue(at=time){q.clear();for(const note of visibleNotes())if(note.start<at-.06)q.add(note.id)}
 function seekTo(nextTime){
-  time=clamp(Number(nextTime)||0,0,duration);if(playing){initialTime=time;startedAt=performance.now()}
+  if(preparingPlayback||pendingPlayTimer)pause();
+  audioWatchdog.reset();time=clamp(Number(nextTime)||0,0,duration);if(playing){initialTime=time;startedAt=performance.now()}
   syncTimelineMedia(time,playing);
   rebuildPlayedQueue(time);updateClock();liveSession?.broadcastSeek(time,playing);
 }
@@ -1011,7 +1118,7 @@ function render(ms){
   if(recording){
   time=recordElapsed();if(recordingPlaying)syncRecordingBacking(time,true,false);for(const {note} of pressedKeyboard.values())note.duration=Math.max(.08,time-note.start);
   $('#recordTime').textContent=format(time);$('#clock').textContent=format(time);
- }else if(playing){const mediaPosition=mediaTimelinePosition();if(mediaPosition===null)time=Math.min(duration,initialTime+(ms-startedAt)/1000*playbackSpeed);else{time=clamp(mediaPosition,0,duration);initialTime=time;startedAt=ms}maintainTimelineMedia(time,ms);if(ms-lastLiveSyncAt>1800){lastLiveSyncAt=ms;liveSession?.broadcastSync(time)}if(time>=duration){pause();time=duration}if(ms-lastClockPaintAt>80||time>=duration){lastClockPaintAt=ms;updateClock()}}
+ }else if(playing){const mediaPosition=mediaTimelinePosition();if(mediaPosition===null)time=Math.min(duration,initialTime+(ms-startedAt)/1000*playbackSpeed);else{time=clamp(mediaPosition,0,duration);initialTime=time;startedAt=ms}checkAudioHealth(ms);if(playing)maintainTimelineMedia(time,ms);if(playing&&ms-lastLiveSyncAt>1800){lastLiveSyncAt=ms;liveSession?.broadcastSync(time)}if(time>=duration){pause();time=duration}if(ms-lastClockPaintAt>80||time>=duration){lastClockPaintAt=ms;updateClock()}}
  for(const key of keyEls.values())key.classList.remove('active');
  for(const {note} of pressedKeyboard.values())keyEls.get(note.pitch)?.classList.add('active');
  noteHitRegions=[];const hitEffects=[];
